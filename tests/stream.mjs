@@ -7,6 +7,9 @@ const id = "BV1xx411c7mD";
 const upos = "https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?sig=1";
 const uposAgain = "https://upos-sz-mirrorcos.bilivideo.com/audio.m4s?sig=2";
 const backup = "https://upos-sz-mirrorhw.bilivideo.com/audio.m4s?sig=3";
+const backupTwo = "https://upos-sz-mirrorhwo1.bilivideo.com/audio.m4s?sig=5";
+const external = "https://txl6.nexitech.cn/audio.m4s?sig=6";
+const externalTwo = "https://txl5.nexitech.cn/audio.m4s?sig=7";
 const elsewhere = "https://abc.edge.example.cn:4483/audio.m4s?sig=4";
 
 const cases = [
@@ -30,6 +33,49 @@ const cases = [
     picked: backup,
     asked: [upos, backup],
   },
+  {
+    name: "backup redirects to an external edge host",
+    quality: "high",
+    backups: [backup, backupTwo],
+    answers: {
+      [upos]: "down",
+      [backup]: { status: 302, location: external },
+      [backupTwo]: { status: 302, location: externalTwo },
+    },
+    picked: external,
+    asked: [upos, backup, backupTwo],
+  },
+  {
+    name: "a direct answer beats an unprobed external redirect",
+    quality: "high",
+    backups: [backup, backupTwo],
+    answers: {
+      [upos]: "down",
+      [backup]: { status: 302, location: external },
+      [backupTwo]: 206,
+    },
+    picked: backupTwo,
+    asked: [upos, backup, backupTwo],
+  },
+  {
+    name: "a redirect within bilivideo is followed and returned",
+    quality: "high",
+    backups: [backup],
+    answers: {
+      [upos]: { status: 302, location: backupTwo },
+      [backupTwo]: 206,
+    },
+    picked: backupTwo,
+    asked: [upos, backupTwo],
+  },
+  {
+    name: "a single probeable mirror still resolves its external redirect",
+    quality: "high",
+    backups: [],
+    answers: { [upos]: { status: 302, location: external } },
+    picked: external,
+    asked: [upos],
+  },
 ];
 
 for (const { name, quality, backups = [backup], answers, picked, asked } of cases) {
@@ -42,6 +88,9 @@ for (const { name, quality, backups = [backup], answers, picked, asked } of case
         const answer = answers[url];
         if (answer === undefined) throw new Error(`asked ${url}`);
         if (answer === "down") throw new TypeError("connection failed");
+        if (typeof answer === "object") {
+          return new Response(null, { status: answer.status, headers: answer.location ? { Location: answer.location } : {} });
+        }
         return new Response(null, { status: answer });
       }
       const { pathname } = new URL(url);
@@ -59,9 +108,10 @@ for (const { name, quality, backups = [backup], answers, picked, asked } of case
   assert.equal(result.quality, quality, name);
   assert.equal(result.headers.Range, undefined, name);
   assert.deepEqual(probes.map(({ url }) => url), asked, name);
-  for (const { headers, signal } of probes) {
+  for (const { headers, redirect, signal } of probes) {
     assert.equal(headers.Range, "bytes=0-0", name);
     assert.equal(headers.Referer, result.headers.Referer, name);
+    assert.equal(redirect, "manual", name);
     // Every probe is cut off once answered, so no body is left downloading.
     assert.equal(signal.aborted, true, name);
   }

@@ -1540,37 +1540,77 @@ async function serve(url) {
   return `http://127.0.0.1:${port}/`;
 }
 
-// How many mirrors to try for a track, and how long to wait for each.
+// How many mirrors to try for a track, how many redirects to follow within
+// Bilibili's hosts, and how long to wait for each request.
 const MIRRORS = 3;
+const REDIRECTS = 3;
 const PROBE_MS = 3000;
 
 // Hosts plugin.json lets the plugin itself reach. Mirrors elsewhere, such as
 // third-party PCDN nodes, can't be probed, so they aren't picked.
 const PROBEABLE = /\.bilivideo\.(com|cn)$/;
 
-// The app fetches FLAC and AAC-LC from Bilibili itself, with the headers its
-// servers want, but takes one address and doesn't move on when it fails. So
-// each mirror is first asked for one byte, in audioOf's order, and the app
-// gets the first that answers; if none does, the first as before.
-// TODO: drop this once MyGo takes a list of addresses and falls back itself.
-async function playableMirror(urls, headers) {
-  const candidates = urls.filter((url) => PROBEABLE.test(new URL(url).hostname)).slice(0, MIRRORS);
-  if (candidates.length < 2) return urls[0];
-  for (const url of candidates) {
+const isRedirect = (status) => status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+
+// Ask one mirror for one byte without following redirects automatically: some
+// Bilibili mirrors (such as mirrorhw) answer 302 to a third-party edge host
+// outside plugin.json's network permission, which a followed fetch fails on,
+// and MyGo's player strips Referer across host changes, which that edge host
+// turns away with 403. Returning the resolved Location lets the player fetch
+// it directly with Referer intact.
+async function probeMirror(startUrl, headers) {
+  let current = startUrl;
+  for (let hop = 0; hop <= REDIRECTS; hop++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), PROBE_MS);
+    let status;
+    let location;
     try {
-      const res = await fetch(url, { headers: { ...headers, Range: "bytes=0-0" }, signal: controller.signal });
-      if (res.status === 200 || res.status === 206) return url;
+      const res = await fetch(current, {
+        headers: { ...headers, Range: "bytes=0-0" },
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      status = res.status;
+      location = res.headers.get("location");
     } catch {
-      // Unreachable, or too slow: try the next.
+      return null;
     } finally {
       clearTimeout(timer);
       // A server that ignores Range answers 200 with the whole file; stop it.
       controller.abort();
     }
+    if (status === 200 || status === 206) return { ok: true, url: current };
+    if (!isRedirect(status) || !location) return null;
+    let next;
+    try {
+      next = new URL(location, current);
+    } catch {
+      return null;
+    }
+    if (next.protocol !== "https:" && next.protocol !== "http:") return null;
+    if (!PROBEABLE.test(next.hostname)) return { ok: false, url: next.href };
+    current = next.href;
   }
-  return urls[0];
+  return null;
+}
+
+// The app fetches FLAC and AAC-LC from Bilibili itself, with the headers its
+// servers want, but takes one address and doesn't move on when it fails. So
+// each mirror is first asked for one byte, in audioOf's order, and the app
+// gets the first that answers directly; failing that, the first resolved
+// redirect target; if none answers, the first as before.
+// TODO: drop this once MyGo takes a list of addresses and falls back itself.
+async function playableMirror(urls, headers) {
+  const candidates = urls.filter((url) => PROBEABLE.test(new URL(url).hostname)).slice(0, MIRRORS);
+  if (!candidates.length) return urls[0];
+  let redirected = null;
+  for (const url of candidates) {
+    const hit = await probeMirror(url, headers);
+    if (hit?.ok) return hit.url;
+    if (hit && !redirected) redirected = hit.url;
+  }
+  return redirected || urls[0];
 }
 
 export async function stream({ id, quality }) {
